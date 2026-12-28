@@ -279,8 +279,13 @@ private final class T3ImageViewerPage: UIView, UIScrollViewDelegate {
   private let failure = UIStackView()
   private var spinnerDelay: DispatchWorkItem?
   private var laidOutSize = CGSize.zero
+  /// What the bars and the device cover, which a zoomed image can be pulled clear of.
+  private var coveredInsets = UIEdgeInsets.zero
+  private var fitsInsideCoveredInsets = false
+  private var wasZoomed = false
   private(set) var isFull = false
   var onRetry: (() -> Void)?
+  var onZoomIn: (() -> Void)?
 
   override init(frame: CGRect) {
     super.init(frame: frame)
@@ -407,7 +412,40 @@ private final class T3ImageViewerPage: UIView, UIScrollViewDelegate {
     let fill = max(bounds.width / imageView.frame.width, bounds.height / imageView.frame.height)
     let pixels = 1 / fit / (window?.screen.scale ?? 2)
     scroll.maximumZoomScale = max(3, fill * 1.5, pixels)
-    centerImage()
+    updateMinimumZoom(resting: true)
+  }
+
+  /// `fitsInside` rests the image clear of the insets; otherwise it rests against the full bounds.
+  func setCoveredInsets(_ insets: UIEdgeInsets, fitsInside: Bool) {
+    guard insets != coveredInsets || fitsInside != fitsInsideCoveredInsets else { return }
+    let resting = !isZoomed
+    coveredInsets = insets
+    fitsInsideCoveredInsets = fitsInside
+    // Before the first layout there is no image frame to fit; that layout reads the new insets.
+    guard laidOutSize != .zero, laidOutSize == bounds.size else { return }
+    let atTop = scroll.contentOffset.y <= 0.5 - scroll.contentInset.top
+    let atBottom = scroll.contentOffset.y >= bottomOffset - 0.5
+    updateMinimumZoom(resting: resting)
+    // An edge that was pulled clear stays clear of bars that come back.
+    guard isZoomed, !scroll.isZooming else { return }
+    if atTop {
+      scroll.contentOffset.y = -scroll.contentInset.top
+    } else if atBottom {
+      scroll.contentOffset.y = bottomOffset
+    }
+  }
+
+  private var bottomOffset: CGFloat { scroll.contentSize.height + scroll.contentInset.bottom - scroll.bounds.height }
+
+  /// Fitting inside the insets lowers the minimum zoom instead of resizing the image, so showing or
+  /// hiding the bars never moves an image that is zoomed or being pinched.
+  private func updateMinimumZoom(resting: Bool) {
+    let size = imageView.bounds.size
+    let area = fitsInsideCoveredInsets ? bounds.inset(by: coveredInsets) : bounds
+    let minimum = max(0.1, min(1, area.width / size.width, area.height / size.height))
+    scroll.minimumZoomScale = minimum
+    if resting || (scroll.zoomScale < minimum && !scroll.isZooming) { scroll.zoomScale = minimum }
+    updateContentInset()
   }
 
   /// The fitted frame of the image, for the opening transition.
@@ -418,12 +456,31 @@ private final class T3ImageViewerPage: UIView, UIScrollViewDelegate {
 
   func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
 
-  func scrollViewDidZoom(_ scrollView: UIScrollView) { centerImage() }
+  func scrollViewDidZoom(_ scrollView: UIScrollView) {
+    updateContentInset()
+    let zoomedIn = isZoomed && !wasZoomed
+    wasZoomed = isZoomed
+    if zoomedIn { onZoomIn?() }
+  }
 
-  private func centerImage() {
-    let content = scroll.contentSize
-    imageView.center = CGPoint(x: max(content.width, scroll.bounds.width) / 2,
-                               y: max(content.height, scroll.bounds.height) / 2)
+  /// Centers an image that fits, and lets a larger one scroll until its edges are clear of the insets.
+  private func updateContentInset() {
+    let covered = isZoomed || fitsInsideCoveredInsets ? coveredInsets : .zero
+    let (left, right) = Self.contentInset(
+      for: scroll.contentSize.width, in: bounds.width, leading: covered.left, trailing: covered.right)
+    let (top, bottom) = Self.contentInset(
+      for: scroll.contentSize.height, in: bounds.height, leading: covered.top, trailing: covered.bottom)
+    scroll.contentInset = UIEdgeInsets(top: top, left: left, bottom: bottom, right: right)
+    if !isZoomed, !scroll.isZooming { scroll.contentOffset = CGPoint(x: -left, y: -top) }
+  }
+
+  private static func contentInset(for length: CGFloat, in available: CGFloat, leading: CGFloat,
+                                   trailing: CGFloat) -> (CGFloat, CGFloat) {
+    let slack = available - length
+    // Half a point absorbs rounding, which would otherwise leave a fitted image scrollable.
+    guard slack + 0.5 >= leading + trailing else { return (leading, trailing) }
+    let start = max(leading, min(slack / 2, slack - trailing))
+    return (start, slack - start)
   }
 
   func toggleZoom(at point: CGPoint) {
@@ -535,6 +592,10 @@ final class T3ImageViewerController: UIViewController, UIScrollViewDelegate, UIG
       let page = T3ImageViewerPage()
       page.imageView.accessibilityLabel = titles[index]
       page.onRetry = { [weak self] in self?.onRetry(index) }
+      page.onZoomIn = { [weak self] in
+        guard let self, !self.transitioning else { return }
+        self.setChromeHidden(true)
+      }
       page.scroll.panGestureRecognizer.require(toFail: dismissPan)
       page.setLoading()
       pages.append(page)
@@ -592,6 +653,17 @@ final class T3ImageViewerController: UIViewController, UIScrollViewDelegate, UIG
     titleLabel.text = title
     counterLabel.text = counter
     counterLabel.isHidden = counter == nil
+  }
+
+  override func viewSafeAreaInsetsDidChange() {
+    super.viewSafeAreaInsetsDidChange()
+    updateCoveredInsets()
+  }
+
+  private func updateCoveredInsets() {
+    // An image being dragged away or closed keeps its size while the bars leave.
+    guard !closing, dismissPan.state != .began, dismissPan.state != .changed else { return }
+    for page in pages { page.setCoveredInsets(view.safeAreaInsets, fitsInside: !chromeHidden) }
   }
 
   override func viewDidLayoutSubviews() {
@@ -704,13 +776,15 @@ final class T3ImageViewerController: UIViewController, UIScrollViewDelegate, UIG
     transition.layer.cornerRadius = Self.cornerRadius(of: source)
     let sourceAlpha = source.alpha
     source.alpha = 0
+    setBarsVisible(true)
+    // The bars only join the safe area, which the image rests inside, once they are laid out.
+    navigationController?.view.layoutIfNeeded()
     let target = page.fittedFrame(in: view)
     let animator = UIViewPropertyAnimator(duration: 0.42, dampingRatio: 0.86) {
       transition.frame = target
       transition.layer.cornerRadius = 0
       self.backdrop.alpha = 1
     }
-    setBarsVisible(true)
     animator.addCompletion { _ in
       source.alpha = sourceAlpha
       transition.removeFromSuperview()
@@ -828,7 +902,11 @@ final class T3ImageViewerController: UIViewController, UIScrollViewDelegate, UIG
     guard chromeHidden != hidden else { return }
     chromeHidden = hidden
     setBarsVisible(!hidden)
-    UIView.animate(withDuration: 0.2) { self.setNeedsStatusBarAppearanceUpdate() }
+    UIView.animate(withDuration: 0.2) {
+      self.setNeedsStatusBarAppearanceUpdate()
+      self.navigationController?.view.layoutIfNeeded()
+      self.updateCoveredInsets()
+    }
     setNeedsUpdateOfHomeIndicatorAutoHidden()
   }
 
